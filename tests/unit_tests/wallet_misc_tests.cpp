@@ -6,6 +6,8 @@
 #include "epee/include/include_base_utils.h"
 #include "wallet/wallet2.h"
 #include "wallet/view_iface.h"
+#include "wallet/plain_wallet_api.h"
+#include "wallet/wallet_helpers.h"
 #include "../core_tests/random_helper.h"
 #include "wallet/wallet_rpc_server.h"
 #include "currency_core/currency_core.h"
@@ -71,6 +73,143 @@ TEST(gui_password_json, shared_request_fields_preserve_transport_and_plain_api)
   EXPECT_EQ("seed password", restore.seed_pass);
   ASSERT_TRUE(epee::serialization::load_t_from_json(seed, R"({"seed_password":"seed password"})"));
   EXPECT_EQ("seed password", seed.seed_password);
+}
+
+TEST(plain_wallet_password_json, password_fields_are_independent)
+{
+  view::open_wallet_request open{};
+  ASSERT_TRUE(epee::serialization::load_t_from_json(open, R"({"pass":"MTIzNDU2"})"));
+  ASSERT_TRUE(tools::apply_base64_password(open.pass_base64, open.pass));
+  EXPECT_EQ("MTIzNDU2", open.pass);
+  EXPECT_EQ(std::string::npos, epee::serialization::store_t_to_json(open).find("pass_base64"));
+
+  ASSERT_TRUE(epee::serialization::load_t_from_json(open, R"({"pass_base64":"cGFceDQxc3M=","pass":"old"})"));
+  ASSERT_TRUE(tools::apply_base64_password(open.pass_base64, open.pass));
+  EXPECT_EQ(R"(pa\x41ss)", open.pass);
+
+  const struct { const char* json; const char* pass; const char* seed_pass; } cases[] = {
+    {R"({"pass":"old","seed_pass":"legacy","pass_base64":"cGFceDQxc3M=","seed_pass_base64":"MTIzNDU2"})", R"(pa\x41ss)", "123456"},
+    {R"({"pass":"old","seed_pass_base64":"MTIzNDU2"})", "old", "123456"},
+    {R"({"pass_base64":"cGFceDQxc3M=","seed_pass":"legacy"})", R"(pa\x41ss)", "legacy"},
+    {R"({"pass_base64":"cGFceDQxc3M="})", R"(pa\x41ss)", ""},
+    {R"({"seed_pass_base64":"MTIzNDU2"})", "", "123456"}
+  };
+  for (const auto& test : cases)
+  {
+    SCOPED_TRACE(test.json);
+    view::restore_wallet_request restore{};
+    ASSERT_TRUE(epee::serialization::load_t_from_json(restore, test.json));
+    ASSERT_TRUE(tools::apply_base64_password(restore.pass_base64, restore.pass));
+    ASSERT_TRUE(tools::apply_base64_password(restore.seed_pass_base64, restore.seed_pass));
+    EXPECT_EQ(test.pass, restore.pass);
+    EXPECT_EQ(test.seed_pass, restore.seed_pass);
+  }
+
+  view::restore_wallet_from_derivation_request derivation{};
+  ASSERT_TRUE(epee::serialization::load_t_from_json(derivation, R"({"pass_base64":"w6jwn5iA"})"));
+  ASSERT_TRUE(tools::apply_base64_password(derivation.pass_base64, derivation.pass));
+  EXPECT_EQ("\xC3\xA8\xF0\x9F\x98\x80", derivation.pass);
+}
+
+TEST(plain_wallet_password_json, malformed_password_does_not_fall_back)
+{
+  for (const char* method : {"open", "restore", "restore_from_derivations", "get_seed_phrase_info"})
+  {
+    SCOPED_TRACE(method);
+    const std::string params = std::string(method) == "get_seed_phrase_info" ?
+      R"({"seed_password":"old","seed_password_base64":"!!!"})" : R"({"pass":"old","pass_base64":"MTIz!"})";
+    view::api_response response{};
+    ASSERT_TRUE(epee::serialization::load_t_from_json(response, plain_wallet::sync_call(method, 0, params)));
+    EXPECT_EQ("Wrong parameter", response.error_code);
+  }
+  view::api_response response{};
+  ASSERT_TRUE(epee::serialization::load_t_from_json(response, plain_wallet::sync_call("restore", 0,
+    R"({"pass_base64":"MTIz","seed_pass":"old","seed_pass_base64":"Zg="})")));
+  EXPECT_EQ("Wrong parameter", response.error_code);
+}
+
+TEST(plain_wallet_password_json, seed_export_and_verification)
+{
+  using export_rpc = tools::wallet_public::COMMAND_RPC_GET_WALLET_RESTORE_INFO;
+  account_base acc;
+  acc.generate();
+  auto wallet = std::make_shared<tools::wallet2>();
+  wallet->assign_account(acc);
+  tools::wallet_rpc_server rpc(wallet);
+  tools::wallet_rpc_server::connection_context ctx{};
+  epee::json_rpc::error error{};
+  export_rpc::request req{};
+  export_rpc::response res{};
+  ASSERT_TRUE(epee::serialization::load_t_from_json(req, R"({"seed_password_base64":"TVRJek5EVTI="})"));
+  ASSERT_TRUE(rpc.on_getwallet_restore_info(req, res, error, ctx));
+  ASSERT_TRUE(res.seed_phrase == acc.get_seed_phrase("MTIzNDU2"));
+
+  view::seed_info_param check{};
+  check.seed_phrase = res.seed_phrase;
+  check.seed_password = "old";
+  check.seed_password_base64 = "TVRJek5EVTI=";
+  view::seed_phrase_info info{};
+  ASSERT_TRUE(rpc.on_get_seed_phrase_info(check, info, error, ctx));
+  EXPECT_TRUE(info.hash_sum_matched);
+  EXPECT_EQ(acc.get_public_address_str(), info.address);
+
+  view::api_response_t<view::seed_phrase_info> result{};
+  const auto json = epee::serialization::store_t_to_json(check);
+  ASSERT_TRUE(epee::serialization::load_t_from_json(result, plain_wallet::sync_call("get_seed_phrase_info", 0, json)));
+  ASSERT_EQ(API_RETURN_CODE_OK, result.error_code);
+  EXPECT_TRUE(result.response_data.hash_sum_matched);
+  EXPECT_EQ(acc.get_public_address_str(), result.response_data.address);
+
+  check.seed_password_base64 = "!";
+  EXPECT_FALSE(rpc.on_get_seed_phrase_info(check, info, error, ctx));
+  EXPECT_EQ(WALLET_RPC_ERROR_CODE_WRONG_ARGUMENT, error.code);
+}
+
+TEST(plain_wallet_password_json, seed_export_password_combinations)
+{
+  using export_rpc = tools::wallet_public::COMMAND_RPC_GET_WALLET_RESTORE_INFO;
+  account_base acc;
+  acc.generate();
+  auto wallet = std::make_shared<tools::wallet2>();
+  wallet->assign_account(acc);
+  tools::wallet_rpc_server rpc(wallet);
+  tools::wallet_rpc_server::connection_context ctx{};
+
+  // Both fields can be absent, explicitly empty or populated. A malformed string must fail.
+  const std::pair<const char*, const char*> cases[] = {
+    {R"({})", ""},
+    {R"({"seed_password":""})", ""},
+    {R"({"seed_password":"MTIzNDU2"})", "MTIzNDU2"},
+    {R"({"seed_password_base64":""})", ""},
+    {R"({"seed_password":"","seed_password_base64":""})", ""},
+    {R"({"seed_password":"old","seed_password_base64":""})", ""},
+    {R"({"seed_password_base64":"MTIzNDU2"})", "123456"},
+    {R"({"seed_password":"","seed_password_base64":"MTIzNDU2"})", "123456"},
+    {R"({"seed_password":"old","seed_password_base64":"MTIzNDU2"})", "123456"},
+    {R"({"seed_password_base64":"!"})", nullptr},
+    {R"({"seed_password":"","seed_password_base64":"MTIz!"})", nullptr},
+    {R"({"seed_password":"old","seed_password_base64":"Zg="})", nullptr},
+    {R"({"seed_password_base64":"Zh=="})", nullptr},
+    {R"({"seed_password_base64":"Zg==junk"})", nullptr}
+  };
+  for (const auto& [json, expected_password] : cases)
+  {
+    SCOPED_TRACE(json);
+    export_rpc::request req{};
+    ASSERT_TRUE(epee::serialization::load_t_from_json(req, json));
+    export_rpc::response res{};
+    epee::json_rpc::error error{};
+    if (expected_password)
+    {
+      ASSERT_TRUE(rpc.on_getwallet_restore_info(req, res, error, ctx));
+      EXPECT_TRUE(res.seed_phrase == acc.get_seed_phrase(expected_password));
+      continue;
+    }
+    ASSERT_FALSE(rpc.on_getwallet_restore_info(req, res, error, ctx));
+    EXPECT_EQ(WALLET_RPC_ERROR_CODE_WRONG_ARGUMENT, error.code);
+    EXPECT_TRUE(res.seed_phrase.empty());
+    EXPECT_TRUE(res.derivation_secret.empty());
+  }
 }
 
 TEST(wallet, encrypt_buffer)

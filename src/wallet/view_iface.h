@@ -380,9 +380,11 @@ public:
     std::string path;
     uint64_t txs_to_return;
     bool exclude_mining_txs;
+    std::optional<std::string> pass_base64 = std::nullopt;
 
     BEGIN_KV_SERIALIZE_MAP()
       KV_SERIALIZE(pass)
+      KV_SERIALIZE(pass_base64)
       KV_SERIALIZE(path)
       KV_SERIALIZE(txs_to_return)
       KV_SERIALIZE(exclude_mining_txs)
@@ -433,11 +435,15 @@ public:
     std::string seed_pass;
     std::string path;
     std::string seed_phrase;
+    std::optional<std::string> pass_base64 = std::nullopt;
+    std::optional<std::string> seed_pass_base64 = std::nullopt;
 
     BEGIN_KV_SERIALIZE_MAP()
       KV_SERIALIZE(pass)
+      KV_SERIALIZE(pass_base64)
       KV_SERIALIZE(path)
       KV_SERIALIZE(seed_pass)
+      KV_SERIALIZE(seed_pass_base64)
       KV_SERIALIZE(seed_phrase)
     END_KV_SERIALIZE_MAP()
   };
@@ -449,10 +455,12 @@ public:
     std::string secret_derivation;
     bool is_auditable = false;
     uint64_t creation_timestamp;
+    std::optional<std::string> pass_base64 = std::nullopt;
 
 
     BEGIN_KV_SERIALIZE_MAP()
       KV_SERIALIZE(pass)
+      KV_SERIALIZE(pass_base64)
       KV_SERIALIZE(path)
       KV_SERIALIZE_BLOB_AS_HEX_STRING(secret_derivation)
       KV_SERIALIZE(is_auditable)
